@@ -519,7 +519,7 @@ export const JobFormModal: React.FC<JobFormModalProps> = ({
     }
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
 
     const effectiveOwnerName = ownerName.trim() || (isAgencyJob ? (tenant1Name.trim() || realEstateAgentName.trim() || realEstateAgency.trim() || 'Owner') : '');
@@ -550,11 +550,33 @@ export const JobFormModal: React.FC<JobFormModalProps> = ({
 
     triggerHapticFeedback('medium');
 
-    let coordinates: [number, number];
-    if (selectedCoordinates) {
-      coordinates = selectedCoordinates;
-    } else {
-      // Slight jitter around current location
+    let coordinates: [number, number] | null = selectedCoordinates;
+    let resolvedSuburb = suburb;
+
+    // If user manually typed an address without clicking the autocomplete dropdown, auto-geocode on save
+    if (!coordinates && address.trim().length >= 4) {
+      try {
+        setIsGeocodingAddress(true);
+        const queryAddr = address.toLowerCase().includes(suburb.toLowerCase())
+          ? address.trim()
+          : `${address.trim()}, ${suburb} VIC`;
+        const geo = await geocodeAustralianAddress(queryAddr, currentLocation);
+        if (geo && geo.coordinates) {
+          coordinates = geo.coordinates;
+          if (geo.suburb) {
+            const matchedSub = SUBURBS_LIST.find(s => s.toLowerCase() === geo.suburb!.toLowerCase());
+            resolvedSuburb = matchedSub || geo.suburb;
+          }
+        }
+      } catch (err) {
+        console.warn('Auto-geocode on submit fallback:', err);
+      } finally {
+        setIsGeocodingAddress(false);
+      }
+    }
+
+    if (!coordinates) {
+      // Slight jitter around current location only if no address could be geocoded
       const latOffset = (Math.random() - 0.5) * 0.02;
       const lngOffset = (Math.random() - 0.5) * 0.02;
       coordinates = [
@@ -591,7 +613,7 @@ export const JobFormModal: React.FC<JobFormModalProps> = ({
 
     const finalOwnerPhone = ownerPhone.trim() || (isAgencyJob ? tenant1Phone.trim() : '0412 555 019');
     const finalOwnerEmail = ownerEmail.trim() || (isAgencyJob ? tenant1Email.trim() : `${(effectiveOwnerName || 'owner').toLowerCase().replace(/\s+/g, '.')}@gmail.com`);
-    const finalAddress = address.trim() || `${suburb} VIC 3030`;
+    const finalAddress = address.trim() || `${resolvedSuburb} VIC 3030`;
 
     // Persist to Contact Directory (Zero-risk, background safe)
     try {
@@ -601,7 +623,7 @@ export const JobFormModal: React.FC<JobFormModalProps> = ({
           ownerPhone: finalOwnerPhone,
           ownerEmail: finalOwnerEmail,
           propertyAddress: finalAddress,
-          suburb,
+          suburb: resolvedSuburb,
           agencyName: isAgencyJob ? realEstateAgency.trim() : undefined
         });
       }
@@ -610,7 +632,7 @@ export const JobFormModal: React.FC<JobFormModalProps> = ({
         phone: finalOwnerPhone,
         email: finalOwnerEmail,
         address: finalAddress,
-        suburb,
+        suburb: resolvedSuburb,
         coordinates
       });
 
@@ -664,7 +686,7 @@ export const JobFormModal: React.FC<JobFormModalProps> = ({
       clientPhone: finalOwnerPhone,
       clientEmail: finalOwnerEmail,
       address: finalAddress,
-      suburb,
+      suburb: resolvedSuburb,
       coordinates,
       status,
       priority,
@@ -1573,7 +1595,10 @@ export const JobFormModal: React.FC<JobFormModalProps> = ({
                 <div className="sm:col-span-2">
                   <AddressAutocomplete
                     value={address}
-                    onChange={setAddress}
+                    onChange={val => {
+                      setAddress(val);
+                      setSelectedCoordinates(null);
+                    }}
                     onAddressSelect={handleAddressSelect}
                     placeholder="Start typing street address (e.g. 20 Banjo Paterson)..."
                     currentLocation={currentLocation}

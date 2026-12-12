@@ -28,6 +28,8 @@ import { harvestContactsFromJobs } from './services/contactDirectory';
 import {
   initNativeDevice,
   getNativeCurrentPosition,
+  getDetailedCurrentPosition,
+  formatGpsErrorMessage,
   triggerHapticFeedback
 } from './services/nativeMobile';
 import { Plus, X, RefreshCw } from 'lucide-react';
@@ -537,25 +539,46 @@ export function App() {
     setActiveRoute(null);
   };
 
+  // Continuously update live GPS marker while Live GPS mode is active
+  useEffect(() => {
+    if (!isUsingGPS || typeof navigator === 'undefined' || !('geolocation' in navigator)) {
+      return;
+    }
+    const watchId = navigator.geolocation.watchPosition(
+      pos => {
+        setCurrentLocation([pos.coords.latitude, pos.coords.longitude]);
+      },
+      () => {
+        // Ignore transient watch dropouts; keep last valid fix
+      },
+      { enableHighAccuracy: true, maximumAge: 15000, timeout: 15000 }
+    );
+    return () => {
+      navigator.geolocation.clearWatch(watchId);
+    };
+  }, [isUsingGPS]);
+
   // High-accuracy live GPS refresh function
   const handleRefreshLiveLocation = async (announce = true): Promise<[number, number] | null> => {
     setIsLocatingGPS(true);
     try {
       triggerHapticFeedback('light');
-      const pos = await getNativeCurrentPosition();
-      if (pos) {
-        setCurrentLocation(pos);
+      const res = await getDetailedCurrentPosition();
+      if (res.coords) {
+        setCurrentLocation(res.coords);
         setIsUsingGPS(true);
+        setRecenterTrigger(prev => prev + 1);
         triggerHapticFeedback('success');
-        return pos;
+        return res.coords;
       } else if (announce) {
-        alert('Could not acquire live GPS position. Please check location permissions.');
+        triggerHapticFeedback('error');
+        alert(formatGpsErrorMessage(res.errorReason));
       }
       return null;
     } catch (err) {
       console.warn('GPS location request error:', err);
       if (announce) {
-        alert('Location service error. Using default base coordinates.');
+        alert(formatGpsErrorMessage('unavailable'));
       }
       return null;
     } finally {
@@ -567,13 +590,17 @@ export function App() {
   const handleCenterOnMyLocation = async () => {
     setIsLocatingGPS(true);
     triggerHapticFeedback('light');
-    let coords = await getNativeCurrentPosition();
+    const res = await getDetailedCurrentPosition();
+    let coords = res.coords;
     if (!coords) {
-      coords = currentLocation;
-    } else {
-      setCurrentLocation(coords);
-      setIsUsingGPS(true);
+      setIsLocatingGPS(false);
+      triggerHapticFeedback('error');
+      alert(formatGpsErrorMessage(res.errorReason));
+      return;
     }
+
+    setCurrentLocation(coords);
+    setIsUsingGPS(true);
     setIsLocatingGPS(false);
     setRecenterTrigger(prev => prev + 1);
 
@@ -614,7 +641,7 @@ export function App() {
   const handleToggleGpsMode = async () => {
     triggerHapticFeedback('light');
     if (!isUsingGPS) {
-      await handleRefreshLiveLocation(false);
+      await handleRefreshLiveLocation(true);
     } else {
       setCurrentLocation(profile.baseCoordinates);
       setIsUsingGPS(false);

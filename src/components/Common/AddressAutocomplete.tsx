@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { MapPin, Loader2, Navigation, Check, Sparkles } from 'lucide-react';
+import { getDetailedCurrentPosition, formatGpsErrorMessage } from '../../services/nativeMobile';
 
 export interface AddressResult {
   address: string;
@@ -283,68 +284,59 @@ export const AddressAutocomplete: React.FC<AddressAutocompleteProps> = ({
   };
 
   // GPS Current Location button
-  const handleUseCurrentLocation = () => {
-    if (!navigator.geolocation) {
-      alert('Geolocation is not supported by your browser.');
+  const handleUseCurrentLocation = async () => {
+    setIsLocating(true);
+    const res = await getDetailedCurrentPosition();
+    if (!res.coords) {
+      setIsLocating(false);
+      alert(formatGpsErrorMessage(res.errorReason));
       return;
     }
 
-    setIsLocating(true);
-    navigator.geolocation.getCurrentPosition(
-      async (pos) => {
-        const lat = pos.coords.latitude;
-        const lng = pos.coords.longitude;
+    const [lat, lng] = res.coords;
 
-        try {
-          // Reverse geocode
-          const res = await fetch(
-            `https://photon.komoot.io/reverse?lat=${lat}&lon=${lng}`
-          );
-          if (res.ok) {
-            const data = await res.json();
-            if (data.features && data.features[0]) {
-              const p = data.features[0].properties || {};
-              const street = [p.housenumber, p.street || p.name].filter(Boolean).join(' ');
-              const suburb = p.district || p.locality || p.city || 'Point Cook';
-              const state = p.state || 'VIC';
-              const postcode = p.postcode || '';
-              const fullAddress = `${street || 'Current Location'}, ${suburb} ${state} ${postcode}`.trim();
+    try {
+      // Reverse geocode
+      const revRes = await fetch(
+        `https://photon.komoot.io/reverse?lat=${lat}&lon=${lng}`
+      );
+      if (revRes.ok) {
+        const data = await revRes.json();
+        if (data.features && data.features[0]) {
+          const p = data.features[0].properties || {};
+          const street = [p.housenumber, p.street || p.name].filter(Boolean).join(' ');
+          const suburb = p.district || p.locality || p.city || 'Point Cook';
+          const state = p.state || 'VIC';
+          const postcode = p.postcode || '';
+          const fullAddress = `${street || 'Current Location'}, ${suburb} ${state} ${postcode}`.trim();
 
-              onChange(fullAddress);
-              onAddressSelect({
-                address: fullAddress,
-                suburb,
-                state,
-                postcode,
-                coordinates: [lat, lng]
-              });
-              setIsOpen(false);
-              setIsLocating(false);
-              return;
-            }
-          }
-        } catch (e) {
-          console.warn('Reverse geocode error:', e);
+          onChange(fullAddress);
+          onAddressSelect({
+            address: fullAddress,
+            suburb,
+            state,
+            postcode,
+            coordinates: [lat, lng]
+          });
+          setIsOpen(false);
+          setIsLocating(false);
+          return;
         }
+      }
+    } catch (e) {
+      console.warn('Reverse geocode error:', e);
+    }
 
-        // Fallback if reverse geocode fails
-        const fallbackAddress = `GPS Location (${lat.toFixed(4)}, ${lng.toFixed(4)})`;
-        onChange(fallbackAddress);
-        onAddressSelect({
-          address: fallbackAddress,
-          suburb: 'Current Location',
-          coordinates: [lat, lng]
-        });
-        setIsOpen(false);
-        setIsLocating(false);
-      },
-      (err) => {
-        console.error('Geolocation error:', err);
-        setIsLocating(false);
-        alert('Could not access your location. Please check your browser location permissions.');
-      },
-      { enableHighAccuracy: true, timeout: 8000 }
-    );
+    // Fallback if reverse geocode fails
+    const fallbackAddress = `GPS Location (${lat.toFixed(4)}, ${lng.toFixed(4)})`;
+    onChange(fallbackAddress);
+    onAddressSelect({
+      address: fallbackAddress,
+      suburb: 'Current Location',
+      coordinates: [lat, lng]
+    });
+    setIsOpen(false);
+    setIsLocating(false);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {

@@ -387,7 +387,7 @@ export async function geocodeAustralianAddress(
     // 2. Fallback to OpenStreetMap Nominatim with Australia bias
     const cleanSearch = cleaned.replace(/[,;]/g, ' ').replace(/\s+/g, ' ').trim();
     const nomUrl = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(cleanSearch)}&countrycodes=au&format=json&limit=1`;
-    const nomRes = await fetch(nomUrl, { headers: { 'User-Agent': 'HandyMapPro/1.0' } });
+    const nomRes = await fetch(nomUrl, { headers: { 'Accept': 'application/json' } });
     if (nomRes.ok) {
       const nomData = await nomRes.json();
       if (nomData && nomData.length > 0) {

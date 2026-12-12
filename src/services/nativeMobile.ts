@@ -48,40 +48,120 @@ export async function initNativeDevice(onBackButton?: () => void): Promise<void>
   }
 }
 
+export type GpsErrorReason = 'permission_denied' | 'timeout' | 'unavailable' | 'unsupported';
+
+export interface GpsPositionResult {
+  coords: [number, number] | null;
+  errorReason?: GpsErrorReason;
+}
+
+export function formatGpsErrorMessage(reason?: GpsErrorReason): string {
+  if (reason === 'permission_denied') {
+    const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+    const isIOS = /iPad|iPhone|iPod/.test(ua);
+    if (isIOS) {
+      return 'Location access is blocked.\n\nOn iPhone:\n1. Open Settings → Privacy & Security → Location Services → Safari Websites → choose "While Using the App".\n2. In Safari, tap "aA" (or page icon) in the address bar → Website Settings → Location → Allow.';
+    }
+    return 'Location access is blocked.\n\nTap the Lock / Tune icon next to the website address at the top of your browser → Permissions → Location → Allow, then try again.';
+  }
+  if (reason === 'timeout') {
+    return 'GPS signal timed out. Please ensure Location Services are turned ON on your phone and try again.';
+  }
+  if (reason === 'unsupported') {
+    return 'Location services are not supported on this browser or connection.';
+  }
+  return 'Could not detect your current GPS position. Please check that Location Services are enabled on your device.';
+}
+
+/**
+ * Two-stage resilient GPS positioning:
+ * 1. Attempts high-accuracy hardware satellite lock (accepting a fresh 15s fix).
+ * 2. Automatically falls back to fast Wi-Fi / cellular positioning if indoors or satellite lock times out.
+ */
+export async function getDetailedCurrentPosition(): Promise<GpsPositionResult> {
+  if (isNativePlatform && Capacitor.isPluginAvailable('Geolocation')) {
+    try {
+      const perm = await Geolocation.checkPermissions();
+      if (perm.location !== 'granted' && perm.coarseLocation !== 'granted') {
+        const req = await Geolocation.requestPermissions();
+        if (req.location !== 'granted' && req.coarseLocation !== 'granted') {
+          return { coords: null, errorReason: 'permission_denied' };
+        }
+      }
+      try {
+        const position = await Geolocation.getCurrentPosition({
+          enableHighAccuracy: true,
+          timeout: 7000,
+          maximumAge: 15000
+        });
+        return { coords: [position.coords.latitude, position.coords.longitude] };
+      } catch {
+        const fallbackPos = await Geolocation.getCurrentPosition({
+          enableHighAccuracy: false,
+          timeout: 10000,
+          maximumAge: 300000
+        });
+        return { coords: [fallbackPos.coords.latitude, fallbackPos.coords.longitude] };
+      }
+    } catch (err: any) {
+      console.warn('Native GPS error, falling back to browser:', err);
+      const msg = String(err?.message || '').toLowerCase();
+      if (msg.includes('denied') || msg.includes('permission')) {
+        return { coords: null, errorReason: 'permission_denied' };
+      }
+    }
+  }
+
+  // Browser / PWA Geolocation with 2-stage fallback
+  if (typeof navigator !== 'undefined' && 'geolocation' in navigator) {
+    const requestBrowserPosition = (options: PositionOptions): Promise<GeolocationPosition> =>
+      new Promise((resolve, reject) => {
+        navigator.geolocation.getCurrentPosition(resolve, reject, options);
+      });
+
+    try {
+      // Stage 1: High-accuracy GPS
+      const pos = await requestBrowserPosition({
+        enableHighAccuracy: true,
+        timeout: 7000,
+        maximumAge: 15000
+      });
+      return { coords: [pos.coords.latitude, pos.coords.longitude] };
+    } catch (err: any) {
+      // Code 1 === PERMISSION_DENIED — do not retry, return immediately
+      if (err && err.code === 1) {
+        return { coords: null, errorReason: 'permission_denied' };
+      }
+
+      // Stage 2: Fast network / Wi-Fi / cell-tower fallback
+      try {
+        const fallbackPos = await requestBrowserPosition({
+          enableHighAccuracy: false,
+          timeout: 10000,
+          maximumAge: 300000
+        });
+        return { coords: [fallbackPos.coords.latitude, fallbackPos.coords.longitude] };
+      } catch (err2: any) {
+        if (err2 && err2.code === 1) {
+          return { coords: null, errorReason: 'permission_denied' };
+        }
+        if (err2 && err2.code === 3) {
+          return { coords: null, errorReason: 'timeout' };
+        }
+        return { coords: null, errorReason: 'unavailable' };
+      }
+    }
+  }
+
+  return { coords: null, errorReason: 'unsupported' };
+}
+
 /**
  * High-accuracy device GPS tracking using native hardware GPS on iOS/Android
  */
 export async function getNativeCurrentPosition(): Promise<[number, number] | null> {
-  if (isNativePlatform && Capacitor.isPluginAvailable('Geolocation')) {
-    try {
-      const perm = await Geolocation.checkPermissions();
-      if (perm.location !== 'granted') {
-        const req = await Geolocation.requestPermissions();
-        if (req.location !== 'granted') return null;
-      }
-      const position = await Geolocation.getCurrentPosition({
-        enableHighAccuracy: true,
-        timeout: 10000,
-        maximumAge: 3000
-      });
-      return [position.coords.latitude, position.coords.longitude];
-    } catch (err) {
-      console.warn('Native GPS error, falling back to browser:', err);
-    }
-  }
-
-  // Fallback to browser Geolocation
-  if ('geolocation' in navigator) {
-    return new Promise(resolve => {
-      navigator.geolocation.getCurrentPosition(
-        pos => resolve([pos.coords.latitude, pos.coords.longitude]),
-        () => resolve(null),
-        { enableHighAccuracy: true, timeout: 8000 }
-      );
-    });
-  }
-
-  return null;
+  const res = await getDetailedCurrentPosition();
+  return res.coords;
 }
 
 /**

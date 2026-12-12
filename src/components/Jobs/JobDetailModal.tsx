@@ -25,6 +25,7 @@ import { triggerHapticFeedback } from '../../services/nativeMobile';
 import { SignaturePadModal } from '../Common/SignaturePadModal';
 import { SUBURBS_LIST, REAL_ESTATE_AGENCIES } from '../../data/mockJobs';
 import { AddressAutocomplete, AddressResult } from '../Common/AddressAutocomplete';
+import { geocodeAustralianAddress } from '../../services/workOrderParser';
 import { QuoteBuilder } from './QuoteBuilder';
 import { TimeTracker } from './TimeTracker';
 import { getInterpolatedMessage } from '../../utils/messageTemplates';
@@ -248,7 +249,7 @@ export const JobDetailModal: React.FC<JobDetailModalProps> = ({
   const [editOwnerEmail, setEditOwnerEmail] = useState(job.ownerEmail || job.clientEmail || '');
   const [editAddress, setEditAddress] = useState(job.address);
   const [editSuburb, setEditSuburb] = useState(job.suburb || 'Point Cook');
-  const [editCoordinates, setEditCoordinates] = useState<[number, number]>(job.coordinates);
+  const [editCoordinates, setEditCoordinates] = useState<[number, number] | null>(job.coordinates);
   const [editDuration, setEditDuration] = useState(job.estimatedDurationMinutes);
   const [editAppointmentTime, setEditAppointmentTime] = useState(formatForDateTimeLocal(job.appointmentTime));
   const [editTenant1Name, setEditTenant1Name] = useState(job.tenant1Name || job.tenantName || '');
@@ -703,7 +704,7 @@ export const JobDetailModal: React.FC<JobDetailModalProps> = ({
   };
 
   // Save entire job & scope edits
-  const handleSaveAllJobEdits = (e?: React.FormEvent) => {
+  const handleSaveAllJobEdits = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (!editTitle.trim()) {
       alert('Please enter a job title');
@@ -720,6 +721,29 @@ export const JobDetailModal: React.FC<JobDetailModalProps> = ({
       const d = new Date(editAppointmentTime);
       if (!isNaN(d.getTime())) {
         parsedAppointmentTime = d.toISOString();
+      }
+    }
+
+    let resolvedCoordinates: [number, number] = editCoordinates || job.coordinates;
+    let resolvedSuburb = editSuburb || job.suburb;
+
+    // If address was manually typed/edited without selecting from autocomplete dropdown, auto-geocode on save
+    if (!editCoordinates && editAddress.trim().length >= 4) {
+      try {
+        const targetSub = editSuburb || job.suburb || 'Point Cook';
+        const queryAddr = editAddress.toLowerCase().includes(targetSub.toLowerCase())
+          ? editAddress.trim()
+          : `${editAddress.trim()}, ${targetSub} VIC`;
+        const geo = await geocodeAustralianAddress(queryAddr, currentLocation);
+        if (geo && geo.coordinates) {
+          resolvedCoordinates = geo.coordinates;
+          if (geo.suburb && (!editSuburb || editSuburb === job.suburb)) {
+            const matchedSub = SUBURBS_LIST.find(s => s.toLowerCase() === geo.suburb!.toLowerCase());
+            resolvedSuburb = matchedSub || geo.suburb;
+          }
+        }
+      } catch (err) {
+        console.warn('Auto-geocode on job edit fallback:', err);
       }
     }
 
@@ -740,8 +764,8 @@ export const JobDetailModal: React.FC<JobDetailModalProps> = ({
       clientPhone: editOwnerPhone.trim() || job.clientPhone,
       clientEmail: editOwnerEmail.trim() || job.clientEmail,
       address: editAddress.trim() || job.address,
-      suburb: editSuburb || job.suburb,
-      coordinates: editCoordinates || job.coordinates,
+      suburb: resolvedSuburb,
+      coordinates: resolvedCoordinates,
       appointmentTime: parsedAppointmentTime,
       estimatedDurationMinutes: Number(editDuration) || 45,
       isAgencyJob: editIsAgencyJob,
@@ -1370,7 +1394,10 @@ export const JobDetailModal: React.FC<JobDetailModalProps> = ({
                     <div className="sm:col-span-2">
                       <AddressAutocomplete
                         value={editAddress}
-                        onChange={setEditAddress}
+                        onChange={val => {
+                          setEditAddress(val);
+                          setEditCoordinates(null);
+                        }}
                         onAddressSelect={(res: AddressResult) => {
                           setEditAddress(res.address);
                           if (res.suburb) setEditSuburb(res.suburb);
