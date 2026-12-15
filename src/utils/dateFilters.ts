@@ -57,10 +57,10 @@ export function isSameDay(d1: Date, d2: Date): boolean {
 }
 
 /**
- * Checks whether a job is scheduled or requested for today.
+ * Checks whether a job is scheduled or created/requested today.
  */
 export function isJobToday(job: Job, now: Date = new Date()): boolean {
-  const d = getJobTargetDate(job);
+  const d = getJobDate(job, true);
   if (!d) return false;
   return isSameDay(d, now);
 }
@@ -76,7 +76,7 @@ export function isJobYesterday(job: Job, now: Date = new Date()): boolean {
 }
 
 /**
- * Checks whether a job is scheduled or requested for tomorrow.
+ * Checks whether a job is scheduled for tomorrow.
  */
 export function isJobTomorrow(job: Job, now: Date = new Date()): boolean {
   const d = getJobTargetDate(job);
@@ -89,7 +89,7 @@ export function isJobTomorrow(job: Job, now: Date = new Date()): boolean {
  * Checks whether a job falls within the current calendar week (Monday 00:00 to Sunday 23:59:59).
  */
 export function isJobThisWeek(job: Job, now: Date = new Date()): boolean {
-  const d = getJobTargetDate(job);
+  const d = getJobDate(job, true);
   if (!d) return false;
   const day = now.getDay(); // 0 is Sunday, 1 is Monday...
   const diffToMonday = (day === 0 ? -6 : 1) - day;
@@ -286,36 +286,112 @@ export function formatScheduledDateTime(dateStr?: string, now: Date = new Date()
 }
 
 /**
- * Sorts jobs in ascending order of scheduled date & time:
- * - Jobs with an appointmentTime are sorted chronologically from earliest to latest.
- * - Jobs without appointmentTime follow after, sorted by their creation/quote requested date.
+ * Formats a job's creation / quote-request date for display on unscheduled cards:
+ * e.g. "Added Today", "Added Yesterday", "Added 15 Dec"
  */
-export function sortJobsByScheduledAscending(jobs: Job[]): Job[] {
+export function formatAddedDateLabel(
+  job: Pick<Job, 'createdAt' | 'quoteRequestedDate'>,
+  now: Date = new Date()
+): { label: string; isToday: boolean } | null {
+  const raw = job.createdAt || job.quoteRequestedDate;
+  if (!raw) return null;
+  const d = new Date(raw);
+  if (isNaN(d.getTime())) return null;
+
+  if (isSameDay(d, now)) {
+    return { label: 'Added Today', isToday: true };
+  }
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (isSameDay(d, yesterday)) {
+    return { label: 'Added Yesterday', isToday: false };
+  }
+  const sameYear = d.getFullYear() === now.getFullYear();
+  const dateShort = d.toLocaleDateString(
+    'en-AU',
+    sameYear ? { day: 'numeric', month: 'short' } : { day: 'numeric', month: 'short', year: 'numeric' }
+  );
+  return { label: `Added ${dateShort}`, isToday: false };
+}
+
+/**
+ * Sorts jobs strictly by newest created / requested date first (Latest Added).
+ */
+export function sortJobsByLatestAdded(jobs: Job[]): Job[] {
   return [...jobs].sort((a, b) => {
-    const timeA = a.appointmentTime ? new Date(a.appointmentTime).getTime() : null;
-    const timeB = b.appointmentTime ? new Date(b.appointmentTime).getTime() : null;
-
-    // Both have appointment times: sort earliest first (ascending)
-    if (timeA && timeB) {
-      return timeA - timeB;
-    }
-    // A has an appointment time, B does not: A comes first
-    if (timeA && !timeB) return -1;
-    // B has an appointment time, A does not: B comes first
-    if (!timeA && timeB) return 1;
-
-    // Neither has an appointment time: sort by quoteRequestedDate or createdAt (earliest first)
-    const fallbackA = new Date(a.quoteRequestedDate || a.createdAt || 0).getTime();
-    const fallbackB = new Date(b.quoteRequestedDate || b.createdAt || 0).getTime();
-    return fallbackA - fallbackB;
+    const createdA = new Date(a.createdAt || a.quoteRequestedDate || a.appointmentTime || 0).getTime();
+    const createdB = new Date(b.createdAt || b.quoteRequestedDate || b.appointmentTime || 0).getTime();
+    return createdB - createdA;
   });
 }
 
 /**
- * Extracts a calendar day grouping key (YYYY-MM-DD) for a job.
- * Jobs without appointmentTime return 'unscheduled'.
+ * Smart schedule sort:
+ * 1. Today & Upcoming scheduled jobs (appointmentTime >= start of today): ascending (earliest upcoming visit first).
+ * 2. Unscheduled leads & quotes (no appointmentTime): newest created/requested first so fresh leads are immediately visible.
+ * 3. Past scheduled jobs (appointmentTime < start of today): most recent past day first (ascending time within the same day) so old October appointments never bury current work.
  */
-export function getJobDayGroupKey(job: Job): string {
+export function sortJobsByScheduledAscending(jobs: Job[], now: Date = new Date()): Job[] {
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0).getTime();
+
+  const getTier = (time: number | null): number => {
+    if (time !== null && !isNaN(time)) {
+      return time >= startOfToday ? 0 : 2;
+    }
+    return 1;
+  };
+
+  return [...jobs].sort((a, b) => {
+    const rawTimeA = a.appointmentTime ? new Date(a.appointmentTime).getTime() : null;
+    const rawTimeB = b.appointmentTime ? new Date(b.appointmentTime).getTime() : null;
+    const timeA = rawTimeA !== null && !isNaN(rawTimeA) ? rawTimeA : null;
+    const timeB = rawTimeB !== null && !isNaN(rawTimeB) ? rawTimeB : null;
+
+    const tierA = getTier(timeA);
+    const tierB = getTier(timeB);
+    if (tierA !== tierB) return tierA - tierB;
+
+    // Tier 0: Today & Upcoming scheduled appointments -> chronological ascending
+    if (tierA === 0 && timeA !== null && timeB !== null) {
+      return timeA - timeB;
+    }
+
+    // Tier 1: Unscheduled jobs -> newest created / requested first
+    if (tierA === 1) {
+      const createdA = new Date(a.createdAt || a.quoteRequestedDate || 0).getTime();
+      const createdB = new Date(b.createdAt || b.quoteRequestedDate || 0).getTime();
+      return createdB - createdA;
+    }
+
+    // Tier 2: Past scheduled appointments -> most recent past day first, ascending time within same day
+    if (timeA !== null && timeB !== null) {
+      const dA = new Date(timeA);
+      const dB = new Date(timeB);
+      const dayStartA = new Date(dA.getFullYear(), dA.getMonth(), dA.getDate()).getTime();
+      const dayStartB = new Date(dB.getFullYear(), dB.getMonth(), dB.getDate()).getTime();
+      if (dayStartA !== dayStartB) return dayStartB - dayStartA;
+      return timeA - timeB;
+    }
+
+    return 0;
+  });
+}
+
+export type JobSortMode = 'latest' | 'schedule';
+
+/**
+ * Extracts a calendar day grouping key (YYYY-MM-DD) for a job.
+ * - In 'schedule' mode: groups by appointmentTime, or 'unscheduled' if none.
+ * - In 'latest' mode: groups by createdAt / quoteRequestedDate ('added:YYYY-MM-DD').
+ */
+export function getJobDayGroupKey(job: Job, sortMode: JobSortMode = 'schedule'): string {
+  if (sortMode === 'latest') {
+    const raw = job.createdAt || job.quoteRequestedDate || job.appointmentTime;
+    if (!raw) return 'added:unknown';
+    const d = new Date(raw);
+    if (isNaN(d.getTime())) return 'added:unknown';
+    return `added:${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+
   if (!job.appointmentTime) return 'unscheduled';
   const d = new Date(job.appointmentTime);
   if (isNaN(d.getTime())) return 'unscheduled';
@@ -324,24 +400,43 @@ export function getJobDayGroupKey(job: Job): string {
 
 /**
  * Formats a day group key into a human-friendly header title.
- * e.g. "Today (Wed, 22 Oct)", "Tomorrow (Thu, 23 Oct)", "Friday, 24 Oct"
  */
 export function formatDayGroupHeader(groupKey: string, now: Date = new Date()): string {
-  if (groupKey === 'unscheduled') return 'Unscheduled Quotes & Leads';
-  const parts = groupKey.split('-').map(Number);
+  if (groupKey === 'unscheduled') return 'Unscheduled Quotes & Leads (Newest First)';
+  if (groupKey === 'added:unknown') return 'Other Jobs';
+
+  const isAddedMode = groupKey.startsWith('added:');
+  const cleanKey = isAddedMode ? groupKey.slice('added:'.length) : groupKey;
+
+  const parts = cleanKey.split('-').map(Number);
   if (parts.length !== 3 || parts.some(isNaN)) return groupKey;
   const d = new Date(parts[0], parts[1] - 1, parts[2]);
+
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+
+  if (isAddedMode) {
+    if (isSameDay(d, now)) {
+      return `Added Today (${d.toLocaleDateString('en-AU', { weekday: 'short', day: 'numeric', month: 'short' })})`;
+    }
+    if (isSameDay(d, yesterday)) {
+      return `Added Yesterday (${d.toLocaleDateString('en-AU', { weekday: 'short', day: 'numeric', month: 'short' })})`;
+    }
+    return `Added ${d.toLocaleDateString('en-AU', { weekday: 'long', day: 'numeric', month: 'short' })}`;
+  }
 
   if (isSameDay(d, now)) {
     return `Today (${d.toLocaleDateString('en-AU', { weekday: 'short', day: 'numeric', month: 'short' })})`;
   }
-  const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
   if (isSameDay(d, tomorrow)) {
     return `Tomorrow (${d.toLocaleDateString('en-AU', { weekday: 'short', day: 'numeric', month: 'short' })})`;
   }
-  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
   if (isSameDay(d, yesterday)) {
     return `Yesterday (${d.toLocaleDateString('en-AU', { weekday: 'short', day: 'numeric', month: 'short' })})`;
+  }
+
+  if (d < yesterday) {
+    return `Past Visit • ${d.toLocaleDateString('en-AU', { weekday: 'short', day: 'numeric', month: 'short' })}`;
   }
 
   return d.toLocaleDateString('en-AU', { weekday: 'long', day: 'numeric', month: 'short' });

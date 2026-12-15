@@ -15,7 +15,10 @@ import {
   formatJobDisplayId,
   formatDate,
   formatTime,
+  JobSortMode,
   sortJobsByScheduledAscending,
+  sortJobsByLatestAdded,
+  formatAddedDateLabel,
   formatScheduledDateTime,
   getJobDayGroupKey,
   formatDayGroupHeader
@@ -108,6 +111,24 @@ export const JobList: React.FC<JobListProps> = ({
   onOpenContacts
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
+  const [sortMode, setSortMode] = useState<JobSortMode>(() => {
+    try {
+      const saved = localStorage.getItem('handymap_jobs_sort_mode');
+      return saved === 'schedule' ? 'schedule' : 'latest';
+    } catch {
+      return 'latest';
+    }
+  });
+
+  const handleChangeSortMode = (mode: JobSortMode) => {
+    triggerHapticFeedback('light');
+    setSortMode(mode);
+    try {
+      localStorage.setItem('handymap_jobs_sort_mode', mode);
+    } catch {
+      // ignore storage quota errors
+    }
+  };
   const [isQuickImporting, setIsQuickImporting] = useState(false);
   const quickPdfInputRef = React.useRef<HTMLInputElement>(null);
 
@@ -306,18 +327,20 @@ export const JobList: React.FC<JobListProps> = ({
       return matchesDate && matchesSearch;
     });
 
-    return sortJobsByScheduledAscending(matching);
-  }, [statusAndAgencyJobs, dateFilter, customDateStart, customDateEnd, searchTerm]);
+    return sortMode === 'latest'
+      ? sortJobsByLatestAdded(matching)
+      : sortJobsByScheduledAscending(matching);
+  }, [statusAndAgencyJobs, dateFilter, customDateStart, customDateEnd, searchTerm, sortMode]);
 
   // Compute count of jobs in each day group
   const dayGroupCounts = React.useMemo(() => {
     const counts: Record<string, number> = {};
     for (const job of filteredJobs) {
-      const key = getJobDayGroupKey(job);
+      const key = getJobDayGroupKey(job, sortMode);
       counts[key] = (counts[key] || 0) + 1;
     }
     return counts;
-  }, [filteredJobs]);
+  }, [filteredJobs, sortMode]);
 
   return (
     <div className="flex flex-col h-full bg-slate-50 overflow-y-auto overflow-x-hidden pb-[calc(6.5rem+env(safe-area-inset-bottom,0px))] text-slate-900 p-3 sm:p-6 max-w-5xl mx-auto w-full">
@@ -335,8 +358,35 @@ export const JobList: React.FC<JobListProps> = ({
           </p>
         </div>
 
-        {/* Quick Action Buttons */}
+        {/* Quick Action Buttons & Sort Mode Toggle */}
         <div className="flex items-center gap-2 shrink-0">
+          <div className="inline-flex items-center bg-slate-200/80 p-0.5 rounded-xl border border-slate-200">
+            <button
+              type="button"
+              onClick={() => handleChangeSortMode('latest')}
+              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-extrabold transition ${
+                sortMode === 'latest'
+                  ? 'bg-white text-slate-900 shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+              title="Show newest added & requested jobs first"
+            >
+              Latest
+            </button>
+            <button
+              type="button"
+              onClick={() => handleChangeSortMode('schedule')}
+              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-extrabold transition ${
+                sortMode === 'schedule'
+                  ? 'bg-white text-slate-900 shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+              title="Order by upcoming scheduled visits first"
+            >
+              Schedule
+            </button>
+          </div>
+
           <button
             type="button"
             onClick={() => {
@@ -1166,12 +1216,13 @@ export const JobList: React.FC<JobListProps> = ({
           {filteredJobs.map((job, idx) => {
             const statusCfg = STATUS_CONFIG[job.status];
             const activeReminder = reminders.find(r => r.jobId === job.id && !r.isSnoozed);
-            const currentDayKey = getJobDayGroupKey(job);
-            const prevDayKey = idx > 0 ? getJobDayGroupKey(filteredJobs[idx - 1]) : null;
+            const currentDayKey = getJobDayGroupKey(job, sortMode);
+            const prevDayKey = idx > 0 ? getJobDayGroupKey(filteredJobs[idx - 1], sortMode) : null;
             const isNewDayGroup = currentDayKey !== prevDayKey;
             const groupCount = dayGroupCounts[currentDayKey] || 0;
             const groupHeader = formatDayGroupHeader(currentDayKey);
             const schedInfo = formatScheduledDateTime(job.appointmentTime);
+            const addedInfo = formatAddedDateLabel(job);
 
             // Left accent border color mapping
             const statusBorderAccent =
@@ -1251,8 +1302,14 @@ export const JobList: React.FC<JobListProps> = ({
                           <span>{schedInfo.relativeDay} • {schedInfo.time}</span>
                         </span>
                       ) : (
-                        <span className="font-extrabold text-[9px] uppercase tracking-wider px-1.5 py-0.5 rounded border bg-slate-100 text-slate-500 border-slate-200/80 shrink-0">
-                          Unscheduled
+                        <span
+                          className={`font-extrabold text-[9px] uppercase tracking-wider px-1.5 py-0.5 rounded border shrink-0 ${
+                            addedInfo?.isToday
+                              ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                              : 'bg-slate-100 text-slate-600 border-slate-200/80'
+                          }`}
+                        >
+                          {addedInfo ? `Unscheduled • ${addedInfo.label}` : 'Unscheduled'}
                         </span>
                       )}
 
