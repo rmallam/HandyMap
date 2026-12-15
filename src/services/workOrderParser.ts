@@ -348,16 +348,82 @@ export async function geocodeAustralianAddress(
   centerCoords: [number, number] = [-37.9175, 144.7492]
 ): Promise<GeocodeAddressResult | null> {
   try {
-    if (!rawAddress || rawAddress.trim().length < 5) return null;
-    // Strip unit/flat number e.g. "111/38 Clark St" -> "38 Clark St", "Unit 2/88 Sneydes Rd" -> "88 Sneydes Rd"
+    if (!rawAddress || rawAddress.trim().length < 4) return null;
+
+    // 1. Primary: ArcGIS World Geocoder Australian Rooftop Match (Fast, full browser CORS, supports units e.g. 3/79)
+    try {
+      const arcUrl = `https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates?SingleLine=${encodeURIComponent(
+        rawAddress.trim()
+      )}&countryCode=AUS&location=${centerCoords[1]},${centerCoords[0]}&outFields=Match_addr,StAddr,UnitName,Nbrhd,City,RegionAbbr,Postal&maxLocations=1&f=json`;
+      const arcRes = await fetch(arcUrl, { headers: { Accept: 'application/json' } });
+      if (arcRes.ok) {
+        const arcData = await arcRes.json();
+        const cand = arcData.candidates?.[0];
+        if (cand && cand.location && (cand.score === undefined || cand.score >= 70)) {
+          const attrs = cand.attributes || {};
+          const suburb = attrs.Nbrhd || attrs.City || '';
+          const state = attrs.RegionAbbr || 'VIC';
+          const postcode = attrs.Postal || '';
+          let formattedAddress = rawAddress;
+          if (attrs.StAddr) {
+            const streetDisplay =
+              attrs.UnitName && !attrs.StAddr.startsWith(`${attrs.UnitName}/`)
+                ? `${attrs.UnitName}/${attrs.StAddr}`
+                : attrs.StAddr;
+            const sec = [suburb, state, postcode].filter(Boolean).join(' ');
+            formattedAddress = sec ? `${streetDisplay}, ${sec}` : streetDisplay;
+          }
+          return {
+            coordinates: [Number(cand.location.y), Number(cand.location.x)],
+            formattedAddress,
+            suburb,
+            postcode,
+            state
+          };
+        }
+      }
+    } catch (arcErr) {
+      console.warn('ArcGIS geocoding fallback:', arcErr);
+    }
+
+    // Strip unit/flat number for OSM/Photon fallbacks e.g. "111/38 Clark St" -> "38 Clark St"
     const cleaned = rawAddress
-      .replace(/^\s*(?:unit|apt|apartment|flat|lot)?\s*#?\s*\d+\s*[\/\-]?\s*/i, '')
+      .replace(/^\s*(?:unit|apt|apartment|flat|lot)?\s*#?\s*\d+[a-zA-Z]?\s*[\/\-]\s*/i, '')
       .replace(/\s+/g, ' ')
       .trim();
 
-    // 1. Try Photon with local coordinate bias
+    // 2. Fallback: OpenStreetMap Nominatim with Australia bias
+    try {
+      const cleanSearch = cleaned.replace(/[,;]/g, ' ').replace(/\s+/g, ' ').trim();
+      const nomUrl = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(
+        cleanSearch
+      )}&countrycodes=au&format=json&addressdetails=1&limit=1`;
+      const nomRes = await fetch(nomUrl, { headers: { Accept: 'application/json' } });
+      if (nomRes.ok) {
+        const nomData = await nomRes.json();
+        if (nomData && nomData.length > 0) {
+          const item = nomData[0];
+          const addr = item.address || {};
+          const suburb = addr.suburb || addr.town || addr.city_district || addr.city || '';
+          return {
+            coordinates: [parseFloat(item.lat), parseFloat(item.lon)],
+            formattedAddress: item.display_name,
+            suburb,
+            postcode: addr.postcode || '',
+            state: addr.state || 'VIC'
+          };
+        }
+      }
+    } catch (nomErr) {
+      console.warn('Nominatim geocoding fallback:', nomErr);
+    }
+
+    // 3. Secondary Fallback: Photon with no-referrer
     const photonUrl = `https://photon.komoot.io/api/?q=${encodeURIComponent(cleaned)}&lat=${centerCoords[0]}&lon=${centerCoords[1]}&limit=6`;
-    const res = await fetch(photonUrl, { headers: { 'Accept': 'application/json' } });
+    const res = await fetch(photonUrl, {
+      headers: { Accept: 'application/json' },
+      referrerPolicy: 'no-referrer'
+    });
     if (res.ok) {
       const data = await res.json();
       if (data.features && data.features.length > 0) {
@@ -380,22 +446,6 @@ export async function geocodeAustralianAddress(
           suburb,
           postcode,
           state
-        };
-      }
-    }
-
-    // 2. Fallback to OpenStreetMap Nominatim with Australia bias
-    const cleanSearch = cleaned.replace(/[,;]/g, ' ').replace(/\s+/g, ' ').trim();
-    const nomUrl = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(cleanSearch)}&countrycodes=au&format=json&limit=1`;
-    const nomRes = await fetch(nomUrl, { headers: { 'Accept': 'application/json' } });
-    if (nomRes.ok) {
-      const nomData = await nomRes.json();
-      if (nomData && nomData.length > 0) {
-        const item = nomData[0];
-        return {
-          coordinates: [parseFloat(item.lat), parseFloat(item.lon)],
-          formattedAddress: item.display_name,
-          suburb: ''
         };
       }
     }

@@ -30,7 +30,57 @@ interface Suggestion {
   postcode?: string;
   state?: string;
   coordinates: [number, number];
-  source: 'google' | 'osm';
+  source: 'google' | 'arcgis' | 'osm';
+  magicKey?: string;
+  rawText?: string;
+}
+
+const AU_STATE_ABBR: Record<string, string> = {
+  victoria: 'VIC',
+  'new south wales': 'NSW',
+  queensland: 'QLD',
+  'south australia': 'SA',
+  'western australia': 'WA',
+  tasmania: 'TAS',
+  'australian capital territory': 'ACT',
+  'northern territory': 'NT'
+};
+
+function parseArcGisSuggestionText(rawText: string) {
+  const cleaned = rawText.replace(/,\s*(AUS|Australia)\s*$/i, '').trim();
+  const parts = cleaned.split(',').map(s => s.trim()).filter(Boolean);
+
+  let primaryText = parts[0] || cleaned;
+  let restStartIdx = 1;
+
+  if (parts.length >= 2 && /^(unit|apt|apartment|flat|lot|suite|shop)\s+\S+$/i.test(parts[1])) {
+    const unitVal = parts[1].replace(/^(unit|apt|apartment|flat|lot|suite|shop)\s+/i, '').trim();
+    primaryText = unitVal ? `${unitVal}/${parts[0]}` : `${parts[1]}, ${parts[0]}`;
+    restStartIdx = 2;
+  }
+
+  const remaining = parts.slice(restStartIdx);
+  const suburb = remaining[0] || 'Melbourne';
+  let postcode = '';
+  let state = 'VIC';
+
+  for (const token of remaining) {
+    if (/^\d{4}$/.test(token)) {
+      postcode = token;
+    } else {
+      const lower = token.toLowerCase();
+      if (AU_STATE_ABBR[lower]) {
+        state = AU_STATE_ABBR[lower];
+      } else if (/^(VIC|NSW|QLD|SA|WA|TAS|ACT|NT)$/i.test(token)) {
+        state = token.toUpperCase();
+      }
+    }
+  }
+
+  const secondaryText = [suburb, state, postcode].filter(Boolean).join(' ');
+  const fullAddress = secondaryText ? `${primaryText}, ${secondaryText}` : primaryText;
+
+  return { primaryText, secondaryText, fullAddress, suburb, state, postcode };
 }
 
 declare global {
@@ -59,6 +109,7 @@ export const AddressAutocomplete: React.FC<AddressAutocompleteProps> = ({
 
   const containerRef = useRef<HTMLDivElement>(null);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const latestRequestIdRef = useRef<number>(0);
 
   const googleApiKey =
     import.meta.env.VITE_GOOGLE_MAPS_API_KEY ||
@@ -142,29 +193,122 @@ export const AddressAutocomplete: React.FC<AddressAutocompleteProps> = ({
               setIsLoading(false);
               return;
             }
-            // Fallback to OSM if Google returns no predictions
-            fetchOsmSuggestions(query);
+              // Fallback to multi-provider if Google returns no predictions
+              fetchMultiProviderSuggestions(query);
           }
         );
         return;
       }
 
-      // 2. Default: Ultra-fast Photon / OpenStreetMap Australian Autocomplete
-      await fetchOsmSuggestions(query);
+      // 2. Default: Multi-provider Australian Rooftop Autocomplete (ArcGIS -> Nominatim -> Photon)
+      await fetchMultiProviderSuggestions(query);
     } catch (err) {
       console.error('Address lookup error:', err);
       setIsLoading(false);
     }
   };
 
-  const fetchOsmSuggestions = async (query: string) => {
+  const fetchMultiProviderSuggestions = async (query: string) => {
+    const reqId = ++latestRequestIdRef.current;
+
     try {
-      // Photon API biased around Melbourne / Victoria
+      // Provider 1: ArcGIS World Geocoder Australian Rooftop Suggest (Fast ~140ms, full browser CORS, unit support)
+      try {
+        const arcSuggestUrl = `https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/suggest?text=${encodeURIComponent(
+          query
+        )}&countryCode=AUS&location=${currentLocation[1]},${currentLocation[0]}&distance=80000&maxSuggestions=6&f=json`;
+        const arcRes = await fetch(arcSuggestUrl, { headers: { Accept: 'application/json' } });
+        if (arcRes.ok) {
+          const arcData = await arcRes.json();
+          if (Array.isArray(arcData.suggestions) && arcData.suggestions.length > 0) {
+            if (reqId !== latestRequestIdRef.current) return;
+            const results: Suggestion[] = arcData.suggestions
+              .filter((s: any) => !s.isCollection && s.text)
+              .map((s: any, idx: number) => {
+                const parsed = parseArcGisSuggestionText(s.text);
+                return {
+                  id: `arcgis-${s.magicKey || idx}`,
+                  primaryText: parsed.primaryText,
+                  secondaryText: parsed.secondaryText,
+                  fullAddress: parsed.fullAddress,
+                  suburb: parsed.suburb,
+                  postcode: parsed.postcode,
+                  state: parsed.state,
+                  coordinates: [currentLocation[0], currentLocation[1]],
+                  source: 'arcgis' as const,
+                  magicKey: s.magicKey,
+                  rawText: s.text
+                };
+              });
+
+            if (results.length > 0) {
+              setSuggestions(results);
+              setSelectedIndex(-1);
+              setIsOpen(true);
+              setIsLoading(false);
+              return;
+            }
+          }
+        }
+      } catch (arcErr) {
+        console.warn('ArcGIS suggest fallback to Nominatim:', arcErr);
+      }
+
+      // Provider 2: OpenStreetMap Nominatim Australia Search (CORS *)
+      try {
+        const nomUrl = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(
+          query
+        )}&countrycodes=au&format=json&addressdetails=1&limit=6&viewbox=144.3,-37.5,145.5,-38.2&bounded=0`;
+        const nomRes = await fetch(nomUrl, { headers: { Accept: 'application/json' } });
+        if (nomRes.ok) {
+          const nomData = await nomRes.json();
+          if (Array.isArray(nomData) && nomData.length > 0) {
+            if (reqId !== latestRequestIdRef.current) return;
+            const results: Suggestion[] = nomData.map((item: any, idx: number) => {
+              const addr = item.address || {};
+              const streetPart = [addr.house_number, addr.road || addr.pedestrian].filter(Boolean).join(' ');
+              const suburbPart =
+                addr.suburb || addr.town || addr.village || addr.city_district || addr.municipality || addr.city || 'Melbourne';
+              const rawState = addr.state || 'VIC';
+              const statePart = AU_STATE_ABBR[rawState.toLowerCase()] || rawState;
+              const postcodePart = addr.postcode || '';
+
+              const primaryText = streetPart || item.name || (item.display_name || '').split(',')[0] || 'Location';
+              const secondaryText = [suburbPart, statePart, postcodePart].filter(Boolean).join(' ');
+              const fullAddress = `${primaryText}, ${secondaryText}`;
+
+              return {
+                id: `nom-${item.place_id || idx}`,
+                primaryText,
+                secondaryText,
+                fullAddress,
+                suburb: suburbPart,
+                postcode: postcodePart,
+                state: statePart,
+                coordinates: [parseFloat(item.lat), parseFloat(item.lon)],
+                source: 'osm' as const
+              };
+            });
+
+            setSuggestions(results);
+            setSelectedIndex(-1);
+            setIsOpen(results.length > 0);
+            setIsLoading(false);
+            return;
+          }
+        }
+      } catch (nomErr) {
+        console.warn('Nominatim lookup fallback to Photon:', nomErr);
+      }
+
+      // Provider 3: Photon API fallback (with no-referrer to avoid origin/referer blocks)
       const res = await fetch(
-        `https://photon.komoot.io/api/?q=${encodeURIComponent(query)}&lat=${currentLocation[0]}&lon=${currentLocation[1]}&limit=6`
+        `https://photon.komoot.io/api/?q=${encodeURIComponent(query)}&lat=${currentLocation[0]}&lon=${currentLocation[1]}&limit=6`,
+        { referrerPolicy: 'no-referrer' }
       );
       if (!res.ok) throw new Error('Photon geocoder error');
       const data = await res.json();
+      if (reqId !== latestRequestIdRef.current) return;
 
       if (data.features && data.features.length > 0) {
         const results: Suggestion[] = data.features
@@ -195,21 +339,26 @@ export const AddressAutocomplete: React.FC<AddressAutocompleteProps> = ({
               postcode: postcodePart,
               state: statePart,
               coordinates: coords,
-              source: 'osm'
+              source: 'osm' as const
             };
           });
 
         setSuggestions(results);
+        setSelectedIndex(-1);
         setIsOpen(results.length > 0);
       } else {
         setSuggestions([]);
         setIsOpen(false);
       }
     } catch (err) {
-      console.warn('Photon lookup fallback:', err);
-      setSuggestions([]);
+      console.warn('All geocoder providers failed:', err);
+      if (reqId === latestRequestIdRef.current) {
+        setSuggestions([]);
+      }
     } finally {
-      setIsLoading(false);
+      if (reqId === latestRequestIdRef.current) {
+        setIsLoading(false);
+      }
     }
   };
 
@@ -239,6 +388,49 @@ export const AddressAutocomplete: React.FC<AddressAutocompleteProps> = ({
     let finalSuburb = suggestion.suburb;
     let finalPostcode = suggestion.postcode;
     let finalState = suggestion.state;
+
+    // Also fix Google fallback line if present
+    if (suggestion.source === 'arcgis') {
+      try {
+        setIsLoading(true);
+        const singleLine = suggestion.rawText || suggestion.fullAddress;
+        const magicParam = suggestion.magicKey ? `&magicKey=${encodeURIComponent(suggestion.magicKey)}` : '';
+        const findUrl = `https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates?SingleLine=${encodeURIComponent(
+          singleLine
+        )}${magicParam}&countryCode=AUS&outFields=Match_addr,StAddr,AddNum,StName,StType,UnitName,Nbrhd,City,RegionAbbr,Postal&maxLocations=1&f=json`;
+
+        const findRes = await fetch(findUrl, { headers: { Accept: 'application/json' } });
+        if (findRes.ok) {
+          const findData = await findRes.json();
+          const cand = findData.candidates?.[0];
+          if (cand && cand.location) {
+            finalCoords = [Number(cand.location.y), Number(cand.location.x)];
+            const attrs = cand.attributes || {};
+            if (attrs.Nbrhd || attrs.City) {
+              finalSuburb = attrs.Nbrhd || attrs.City;
+            }
+            if (attrs.Postal) {
+              finalPostcode = attrs.Postal;
+            }
+            if (attrs.RegionAbbr) {
+              finalState = attrs.RegionAbbr;
+            }
+            if (attrs.StAddr) {
+              const streetDisplay =
+                attrs.UnitName && !attrs.StAddr.startsWith(`${attrs.UnitName}/`)
+                  ? `${attrs.UnitName}/${attrs.StAddr}`
+                  : attrs.StAddr;
+              const sec = [finalSuburb, finalState || 'VIC', finalPostcode].filter(Boolean).join(' ');
+              finalAddress = sec ? `${streetDisplay}, ${sec}` : streetDisplay;
+            }
+          }
+        }
+      } catch (e) {
+        console.warn('ArcGIS candidate resolution failed:', e);
+      } finally {
+        setIsLoading(false);
+      }
+    }
 
     // If suggestion is from Google Places and needs precise LatLng
     if (suggestion.source === 'google' && window.google?.maps?.places) {
@@ -296,19 +488,50 @@ export const AddressAutocomplete: React.FC<AddressAutocompleteProps> = ({
     const [lat, lng] = res.coords;
 
     try {
-      // Reverse geocode
-      const revRes = await fetch(
-        `https://photon.komoot.io/reverse?lat=${lat}&lon=${lng}`
+      // 1. Reverse geocode via ArcGIS World Geocoder
+      const arcRevRes = await fetch(
+        `https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/reverseGeocode?location=${lng},${lat}&f=json`,
+        { headers: { Accept: 'application/json' } }
       );
-      if (revRes.ok) {
-        const data = await revRes.json();
-        if (data.features && data.features[0]) {
-          const p = data.features[0].properties || {};
-          const street = [p.housenumber, p.street || p.name].filter(Boolean).join(' ');
-          const suburb = p.district || p.locality || p.city || 'Point Cook';
-          const state = p.state || 'VIC';
-          const postcode = p.postcode || '';
-          const fullAddress = `${street || 'Current Location'}, ${suburb} ${state} ${postcode}`.trim();
+      if (arcRevRes.ok) {
+        const arcRevData = await arcRevRes.json();
+        const addr = arcRevData.address;
+        if (addr) {
+          const street = addr.Address || addr.ShortLabel || 'Current Location';
+          const suburb = addr.Neighborhood || addr.District || addr.City || 'Point Cook';
+          const state = addr.RegionAbbr || AU_STATE_ABBR[(addr.Region || '').toLowerCase()] || 'VIC';
+          const postcode = addr.Postal || '';
+          const fullAddress = `${street}, ${suburb} ${state} ${postcode}`.trim();
+
+          onChange(fullAddress);
+          onAddressSelect({
+            address: fullAddress,
+            suburb,
+            state,
+            postcode,
+            coordinates: [lat, lng]
+          });
+          setIsOpen(false);
+          setIsLocating(false);
+          return;
+        }
+      }
+
+      // 2. Fallback reverse geocode via OpenStreetMap Nominatim
+      const nomRevRes = await fetch(
+        `https://nominatim.openstreetmap.org/reverse?lat=${lat}&lon=${lng}&format=json&addressdetails=1`,
+        { headers: { Accept: 'application/json' } }
+      );
+      if (nomRevRes.ok) {
+        const nomData = await nomRevRes.json();
+        const addr = nomData.address;
+        if (addr) {
+          const street = [addr.house_number, addr.road].filter(Boolean).join(' ') || 'Current Location';
+          const suburb = addr.suburb || addr.town || addr.city_district || addr.city || 'Point Cook';
+          const rawState = addr.state || 'VIC';
+          const state = AU_STATE_ABBR[rawState.toLowerCase()] || rawState;
+          const postcode = addr.postcode || '';
+          const fullAddress = `${street}, ${suburb} ${state} ${postcode}`.trim();
 
           onChange(fullAddress);
           onAddressSelect({
